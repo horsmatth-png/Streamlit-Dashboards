@@ -173,7 +173,7 @@ button[data-testid="stBaseButton-primary"]:hover, .stButton button[kind="primary
   .ffh-hero { padding: 24px 20px; }
   .ffh-hero h1 { font-size: 28px; }
 }
-""[span_0](start_span)"[span_0](end_span)
+"""
 
 
 def get_default_groq_key() -> str:
