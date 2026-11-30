@@ -18,7 +18,7 @@ st.set_page_config(
 BASE_URL = "https://fantasy.premierleague.com/api"
 NEWS_RSS_URL = "https://feeds.bbci.co.uk/sport/football/rss.xml"
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/500.0 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 }
 
 CLUB_COLORS = {
@@ -86,19 +86,35 @@ THEME_CSS = """
 }
 html, body, .stApp, [class*="css"] { font-family: 'Inter', -apple-system, 'Segoe UI', sans-serif; }
 .stApp { background: var(--bg); color: var(--navy); }
-#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"] { display: none !important; visibility: hidden; }
-header[data-testid="stHeader"] { background: #FFFFFF !important; z-index: 50 !important; }
-[data-testid="stSidebarCollapsedControl"] {
-  z-index: 60 !important;
-  background: #FFFFFF !important;
-  border-radius: 999px;
-  box-shadow: 0 2px 8px rgba(11, 27, 58, 0.14);
+#MainMenu, footer, [data-testid="stDecoration"] { display: none !important; visibility: hidden; }
+
+/* Keep Streamlit header and sidebar toggle accessible on all screen sizes */
+header[data-testid="stHeader"] {
+  background: rgba(255, 255, 255, 0.95) !important;
+  backdrop-filter: blur(6px);
+  z-index: 99 !important;
+  visibility: visible !important;
 }
-.block-container { max-width: 1280px; padding-top: 1.5rem; padding-bottom: 4rem; }
+[data-testid="stSidebarCollapsedControl"],
+[data-testid="stSidebarCollapseButton"],
+button[data-testid="stBaseButton-header"],
+button[data-testid="stBaseButton-headerNoPadding"] {
+  display: flex !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  z-index: 100 !important;
+  color: #0B1B3A !important;
+  background: #FFFFFF !important;
+  border: 1px solid #E3E8EF !important;
+  border-radius: 999px !important;
+  box-shadow: 0 2px 8px rgba(11, 27, 58, 0.14) !important;
+}
+
+.block-container { max-width: 1280px; padding-top: 2.2rem; padding-bottom: 4rem; }
 h1, h2, h3, h4 { color: var(--navy); letter-spacing: -0.02em; font-weight: 800; }
 h3 { font-size: 1.35rem !important; margin-top: 1.4rem; }
 [data-testid="stCaptionContainer"] { color: var(--muted); }
-[data-testid="stSidebar"] { background: var(--panel); border-right: 1px solid var(--border); }
+[data-testid="stSidebar"] { background: var(--panel); border-right: 1px solid var(--border); z-index: 98 !important; }
 [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 { font-size: 1.05rem !important; font-weight: 800; }
 .stTabs [data-baseweb="tab-list"] { gap: 6px; border-bottom: 1px solid var(--border); }
 .stTabs [data-baseweb="tab"] { font-weight: 600; color: var(--muted); padding: 12px 18px; height: auto; }
@@ -1256,36 +1272,89 @@ players_df = pd.DataFrame(bootstrap["elements"])
 st.markdown(render_nav(active_gw), unsafe_allow_html=True)
 st.markdown(render_hero(active_gw, get_next_deadline_text(bootstrap["events"])), unsafe_allow_html=True)
 
+# Sync session state for mobile-friendly quick setup + sidebar controls
+if "manager_id_input" not in st.session_state:
+    st.session_state["manager_id_input"] = ""
+if "gw_override" not in st.session_state:
+    st.session_state["gw_override"] = 0
+if "horizon" not in st.session_state:
+    st.session_state["horizon"] = 5
+if "form_weight" not in st.session_state:
+    st.session_state["form_weight"] = 0.5
+if "bank_m" not in st.session_state:
+    st.session_state["bank_m"] = 0.5
+if "free_transfers" not in st.session_state:
+    st.session_state["free_transfers"] = 1
+if "max_per_club" not in st.session_state:
+    st.session_state["max_per_club"] = 3
+if "min_score_gain" not in st.session_state:
+    st.session_state["min_score_gain"] = 12.0
+if "ai_focus" not in st.session_state:
+    st.session_state["ai_focus"] = ""
+
+env_groq_key = get_default_groq_key()
+if "groq_api_key" not in st.session_state:
+    st.session_state["groq_api_key"] = env_groq_key
+
 with st.sidebar:
     st.header("Your Team & Weights")
-    manager_id_input = st.text_input("FPL Manager ID", value="")
-    gw_override = st.number_input("Gameweek Override (0 = Next GW)", min_value=0, max_value=38, value=0, step=1)
-    horizon = st.slider("Lookahead Gameweeks", min_value=3, max_value=8, value=5)
-    form_weight = st.slider("Form Weight", 0.0, 1.0, 0.5, 0.05)
-    fixture_weight = 1.0 - form_weight
-    st.caption(f"Fixture Swing Weight: **{fixture_weight:.2f}**")
-    bank_m = st.number_input("In-the-Bank (£m)", min_value=0.0, max_value=30.0, value=0.5, step=0.1)
-    free_transfers = st.slider("Free Transfers Available", min_value=0, max_value=5, value=1, step=1)
-    max_per_club = st.selectbox("Max Players per Club", [3, 4, 5], index=0)
-    min_score_gain = st.slider("Min Metric Gain to Shortlist", min_value=5.0, max_value=30.0, value=12.0, step=1.0)
+    st.text_input("FPL Manager ID", key="manager_id_input")
+    st.number_input("Gameweek Override (0 = Next GW)", min_value=0, max_value=38, step=1, key="gw_override")
+    st.slider("Lookahead Gameweeks", min_value=3, max_value=8, step=1, key="horizon")
+    st.slider("Form Weight", 0.0, 1.0, step=0.05, key="form_weight")
+    fixture_weight_sb = 1.0 - st.session_state["form_weight"]
+    st.caption(f"Fixture Swing Weight: **{fixture_weight_sb:.2f}**")
+    st.number_input("In-the-Bank (£m)", min_value=0.0, max_value=30.0, step=0.1, key="bank_m")
+    st.slider("Free Transfers Available", min_value=0, max_value=5, step=1, key="free_transfers")
+    st.selectbox("Max Players per Club", [3, 4, 5], key="max_per_club")
+    st.slider("Min Metric Gain to Shortlist", min_value=5.0, max_value=30.0, step=1.0, key="min_score_gain")
 
     st.divider()
     st.header("Groq AI Analyst")
-    env_groq_key = get_default_groq_key()
-    groq_api_key = st.text_input(
+    st.text_input(
         "Groq API Key",
-        value=env_groq_key,
         type="password",
+        key="groq_api_key",
         help="Paste your Groq API key (gsk_...) to enable AI captaincy, XI & transfer advice.",
     )
     if env_groq_key:
         st.caption("✅ Using GROQ_API_KEY from secrets / environment")
-    available_models = fetch_available_groq_models(groq_api_key)
+    available_models = fetch_available_groq_models(st.session_state["groq_api_key"])
     groq_model = st.selectbox("Groq Model", available_models, index=0)
-    ai_focus = st.text_input(
+    st.text_input(
         "Optional Prompt Focus",
         placeholder="e.g. Rate Mitchell to Jacquet, safe captain",
+        key="ai_focus",
     )
+
+# Mobile & quick-access bar right at top of main content so users never get stuck if sidebar is collapsed
+with st.expander("Quick Setup: Manager ID, Bank & AI Key (Mobile & Desktop)", expanded=not st.session_state["manager_id_input"].strip()):
+    q1, q2, q3 = st.columns([2, 1, 2])
+    with q1:
+        st.text_input("FPL Manager ID", key="mobile_manager_id_sync", value=st.session_state["manager_id_input"],
+                      on_change=lambda: st.session_state.update({"manager_id_input": st.session_state["mobile_manager_id_sync"]}))
+    with q2:
+        st.number_input("Bank (£m)", min_value=0.0, max_value=30.0, step=0.1, key="mobile_bank_sync",
+                        value=float(st.session_state["bank_m"]),
+                        on_change=lambda: st.session_state.update({"bank_m": st.session_state["mobile_bank_sync"]}))
+    with q3:
+        st.text_input("Groq API Key", type="password", key="mobile_groq_sync",
+                      value=st.session_state["groq_api_key"],
+                      on_change=lambda: st.session_state.update({"groq_api_key": st.session_state["mobile_groq_sync"]}))
+    if env_groq_key:
+        st.caption("✅ GROQ_API_KEY loaded from Streamlit Secrets")
+
+manager_id_input = st.session_state["manager_id_input"]
+gw_override = int(st.session_state["gw_override"])
+horizon = int(st.session_state["horizon"])
+form_weight = float(st.session_state["form_weight"])
+fixture_weight = 1.0 - form_weight
+bank_m = float(st.session_state["bank_m"])
+free_transfers = int(st.session_state["free_transfers"])
+max_per_club = int(st.session_state["max_per_club"])
+min_score_gain = float(st.session_state["min_score_gain"])
+groq_api_key = st.session_state["groq_api_key"]
+ai_focus = st.session_state["ai_focus"]
 
 target_gw = gw_override if gw_override > 0 else active_gw
 swing_df = build_fixture_swing_df(teams_df, fixtures, target_gw, horizon)
@@ -1576,7 +1645,7 @@ with tab1:
 
                 if run_ai:
                     if not groq_api_key.strip():
-                        st.warning("Enter your **Groq API Key** in the sidebar first.")
+                        st.warning("Enter your **Groq API Key** in the sidebar or Quick Setup box first.")
                     else:
                         with st.spinner(f"Running AI coach briefing with {groq_model}..."):
                             try:
@@ -1607,7 +1676,7 @@ with tab1:
             st.error(f"Could not pull picks for Manager ID `{mgr_id}`. {err_msg or ''}")
             st.caption("Tip: Check your ID in the FPL browser URL (it's the number after `/entry/`), and try setting **Gameweek Override** in the sidebar.")
     else:
-        st.info("Enter your **FPL Manager ID** in the sidebar to pull your live squad, simulate manual transfers like Mitchell → Jacquet, and get your GW13 plan.")
+        st.info("Enter your **FPL Manager ID** in the Quick Setup box above (or the sidebar) to pull your live squad, simulate manual transfers like Mitchell → Jacquet, and get your GW13 plan.")
 
 with tab2:
     section_title("Fixture ticker", f"Next {horizon} gameweeks from GW{target_gw}, best fixture swing first")
