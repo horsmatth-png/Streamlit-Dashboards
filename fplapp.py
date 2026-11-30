@@ -87,8 +87,14 @@ THEME_CSS = """
 html, body, .stApp, [class*="css"] { font-family: 'Inter', -apple-system, 'Segoe UI', sans-serif; }
 .stApp { background: var(--bg); color: var(--navy); }
 #MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"] { display: none !important; visibility: hidden; }
-header[data-testid="stHeader"] { background: transparent; }
-.block-container { max-width: 1280px; padding-top: 0.5rem; padding-bottom: 4rem; }
+header[data-testid="stHeader"] { background: #FFFFFF !important; z-index: 50 !important; }
+[data-testid="stSidebarCollapsedControl"] {
+  z-index: 60 !important;
+  background: #FFFFFF !important;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(11, 27, 58, 0.14);
+}
+.block-container { max-width: 1280px; padding-top: 1.5rem; padding-bottom: 4rem; }
 h1, h2, h3, h4 { color: var(--navy); letter-spacing: -0.02em; font-weight: 800; }
 h3 { font-size: 1.35rem !important; margin-top: 1.4rem; }
 [data-testid="stCaptionContainer"] { color: var(--muted); }
@@ -161,7 +167,13 @@ button[data-testid="stBaseButton-primary"]:hover, .stButton button[kind="primary
 .ffh-news-title { font-weight: 700; font-size: 14px; color: var(--navy); }
 .ffh-news-meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
 @media (max-width: 900px) { .ffh-rating { grid-template-columns: 1fr; } .ffh-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-"""
+@media (max-width: 768px) {
+  .ffh-nav { flex-wrap: wrap; gap: 10px; }
+  .ffh-links { gap: 12px; font-size: 13px; flex-wrap: wrap; }
+  .ffh-hero { padding: 24px 20px; }
+  .ffh-hero h1 { font-size: 28px; }
+}
+""[span_0](start_span)"[span_0](end_span)
 
 
 def get_default_groq_key() -> str:
@@ -736,7 +748,6 @@ def get_active_or_latest_gw(events: list) -> int:
         if ev.get("finished"):
             latest_finished_id = ev["id"]
 
-    # Prefer upcoming gameweek (is_next) first for upcoming GW planning
     return next_id or current_id or latest_finished_id or 1
 
 
@@ -1404,7 +1415,6 @@ with tab1:
             after_rating = after_rating_info["rating"]
             rating_diff = after_rating - before_rating
 
-            # Club cap & budget check on manual transfers
             club_counts_after = active_squad["team"].value_counts().to_dict()
             over_club = [
                 teams_df[teams_df["id"] == tid]["short_name"].iloc[0]
