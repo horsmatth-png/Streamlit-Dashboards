@@ -1,5 +1,6 @@
 import html
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 import requests
@@ -164,7 +165,13 @@ button[data-testid="stBaseButton-primary"]:hover, .stButton button[kind="primary
 
 
 def get_default_groq_key() -> str:
-    return ""
+    try:
+        val = st.secrets.get("GROQ_API_KEY", "")
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+    return os.environ.get("GROQ_API_KEY", "").strip()
 
 
 def compact_html(html_str: str) -> str:
@@ -1260,6 +1267,8 @@ with st.sidebar:
         type="password",
         help="Paste your Groq API key (gsk_...) to enable AI captaincy, XI & transfer advice.",
     )
+    if env_groq_key:
+        st.caption("✅ Using GROQ_API_KEY from secrets / environment")
     available_models = fetch_available_groq_models(groq_api_key)
     groq_model = st.selectbox("Groq Model", available_models, index=0)
     ai_focus = st.text_input(
