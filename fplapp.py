@@ -1381,6 +1381,30 @@ def run_groq_coach_briefing(
     return _extract_groq_text(completion)
 
 
+def init_session_state(default_groq_key: str):
+    defaults = {
+        "manager_id_input": "",
+        "gw_override": 0,
+        "horizon": 5,
+        "form_weight": 0.5,
+        "bank_m": 0.5,
+        "free_transfers": 1,
+        "max_per_club": 3,
+        "min_score_gain": 12.0,
+        "league_mode": "Chasing",
+        "rival_player_ids": [],
+        "groq_api_key": default_groq_key,
+        "groq_model": FALLBACK_GROQ_MODELS[0],
+        "ai_focus": "",
+        "num_manual_transfers": 1,
+        "explorer_pos_filter": ["GKP", "DEF", "MID", "FWD"],
+        "explorer_max_price": 16.0,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
 inject_theme()
 
 bootstrap, fixtures = load_fpl_data()
@@ -1390,32 +1414,8 @@ teams_df = pd.DataFrame(bootstrap["teams"])
 pos_map = {et["id"]: et["singular_name_short"] for et in bootstrap["element_types"]}
 players_df = pd.DataFrame(bootstrap["elements"])
 
-if "manager_id_input" not in st.session_state:
-    st.session_state["manager_id_input"] = ""
-if "gw_override" not in st.session_state:
-    st.session_state["gw_override"] = 0
-if "horizon" not in st.session_state:
-    st.session_state["horizon"] = 5
-if "form_weight" not in st.session_state:
-    st.session_state["form_weight"] = 0.5
-if "bank_m" not in st.session_state:
-    st.session_state["bank_m"] = 0.5
-if "free_transfers" not in st.session_state:
-    st.session_state["free_transfers"] = 1
-if "max_per_club" not in st.session_state:
-    st.session_state["max_per_club"] = 3
-if "min_score_gain" not in st.session_state:
-    st.session_state["min_score_gain"] = 12.0
-if "league_mode" not in st.session_state:
-    st.session_state["league_mode"] = "Chasing"
-if "rival_player_ids" not in st.session_state:
-    st.session_state["rival_player_ids"] = []
-if "ai_focus" not in st.session_state:
-    st.session_state["ai_focus"] = ""
-
 env_groq_key = get_default_groq_key()
-if "groq_api_key" not in st.session_state:
-    st.session_state["groq_api_key"] = env_groq_key
+init_session_state(env_groq_key)
 
 st.markdown(render_nav(active_gw, st.session_state["league_mode"]), unsafe_allow_html=True)
 st.markdown(render_hero(active_gw, get_next_deadline_text(bootstrap["events"])), unsafe_allow_html=True)
@@ -1453,7 +1453,10 @@ with st.sidebar:
     if env_groq_key:
         st.caption("✅ Using GROQ_API_KEY from secrets / environment")
     available_models = fetch_available_groq_models(st.session_state["groq_api_key"])
-    groq_model = st.selectbox("Groq Model", available_models, index=0)
+    if st.session_state["groq_model"] not in available_models:
+        st.session_state["groq_model"] = available_models[0]
+    st.selectbox("Groq Model", available_models, key="groq_model")
+    groq_model = st.session_state["groq_model"]
     st.text_input(
         "Optional Prompt Focus",
         placeholder="e.g. Differentials to gain 25 pts on leader",
@@ -1461,20 +1464,26 @@ with st.sidebar:
     )
 
 with st.expander("Quick Setup: Manager ID, League Mode, Bank & AI Key", expanded=not st.session_state["manager_id_input"].strip()):
+    if "mobile_manager_id_sync" not in st.session_state:
+        st.session_state["mobile_manager_id_sync"] = st.session_state["manager_id_input"]
+    if "mobile_league_mode_sync" not in st.session_state:
+        st.session_state["mobile_league_mode_sync"] = st.session_state["league_mode"]
+    if "mobile_bank_sync" not in st.session_state:
+        st.session_state["mobile_bank_sync"] = float(st.session_state["bank_m"])
+    if "mobile_groq_sync" not in st.session_state:
+        st.session_state["mobile_groq_sync"] = st.session_state["groq_api_key"]
+
     q1, q2, q3, q4 = st.columns([2, 1.5, 1, 2])
     with q1:
         st.text_input(
             "FPL Manager ID",
             key="mobile_manager_id_sync",
-            value=st.session_state["manager_id_input"],
             on_change=lambda: st.session_state.update({"manager_id_input": st.session_state["mobile_manager_id_sync"]}),
         )
     with q2:
-        mode_idx = 0 if st.session_state["league_mode"] == "Chasing" else 1
         st.selectbox(
             "League Mode",
             options=["Chasing", "Top of Mini-League"],
-            index=mode_idx,
             key="mobile_league_mode_sync",
             on_change=lambda: st.session_state.update({"league_mode": st.session_state["mobile_league_mode_sync"]}),
         )
@@ -1485,7 +1494,6 @@ with st.expander("Quick Setup: Manager ID, League Mode, Bank & AI Key", expanded
             max_value=30.0,
             step=0.1,
             key="mobile_bank_sync",
-            value=float(st.session_state["bank_m"]),
             on_change=lambda: st.session_state.update({"bank_m": st.session_state["mobile_bank_sync"]}),
         )
     with q4:
@@ -1493,7 +1501,6 @@ with st.expander("Quick Setup: Manager ID, League Mode, Bank & AI Key", expanded
             "Groq API Key",
             type="password",
             key="mobile_groq_sync",
-            value=st.session_state["groq_api_key"],
             on_change=lambda: st.session_state.update({"groq_api_key": st.session_state["mobile_groq_sync"]}),
         )
     if env_groq_key:
@@ -1545,30 +1552,32 @@ players_df["minutes_share"] = (pd.to_numeric(players_df["minutes"], errors="coer
 players_df["Next GW xP"] = players_df.apply(next_gw_xp, axis=1)
 players_df["xP"] = players_df.apply(project_points, axis=1)
 
+player_lookup_df = players_df.sort_values(["total_points", "xP"], ascending=[False, False])
+all_player_ids = player_lookup_df["id"].astype(int).tolist()
+player_label_map = {
+    int(r["id"]): f"{r['web_name']} ({r['Position']}, {r['Short']}, £{float(r['Price (£m)']):.1f}m)"
+    for _, r in player_lookup_df.iterrows()
+}
+
 section_title("Mini-League Rivals & Strategy", f"Mode: {league_mode} · Add main players your mini-league rivals own")
 with st.container(border=True):
     r_col1, r_col2 = st.columns([2, 1])
     with r_col1:
-        player_lookup_df = players_df.sort_values(["total_points", "xP"], ascending=[False, False])
-        all_player_ids = player_lookup_df["id"].astype(int).tolist()
-        player_label_map = {
-            int(r["id"]): f"{r['web_name']} ({r['Position']}, {r['Short']}, £{float(r['Price (£m)']):.1f}m)"
-            for _, r in player_lookup_df.iterrows()
-        }
         valid_saved_ids = [pid for pid in st.session_state["rival_player_ids"] if pid in player_label_map]
+        st.session_state["rival_player_ids"] = valid_saved_ids
         selected_rival_ids = st.multiselect(
             "Main Players Owned by Mini-League Rivals",
             options=all_player_ids,
-            default=valid_saved_ids,
+            key="rival_player_ids",
             format_func=lambda pid: player_label_map.get(pid, str(pid)),
             placeholder="Search and select players your rivals own (e.g. Haaland, Saka, Palmer...)",
         )
-        st.session_state["rival_player_ids"] = [int(pid) for pid in selected_rival_ids]
     with r_col2:
+        if "main_league_mode_radio" not in st.session_state:
+            st.session_state["main_league_mode_radio"] = st.session_state["league_mode"]
         st.radio(
             "Decision Making Posture",
             options=["Chasing", "Top of Mini-League"],
-            index=0 if league_mode == "Chasing" else 1,
             key="main_league_mode_radio",
             on_change=lambda: st.session_state.update(
                 {"league_mode": st.session_state["main_league_mode_radio"]}
@@ -1611,7 +1620,13 @@ with tab1:
 
             section_title("Manual Transfer Simulator", "Enter up to 3 manual swaps and rate their impact on your team")
             with st.container(border=True):
-                num_manual = st.selectbox("Number of Manual Transfers", [0, 1, 2, 3], index=1)
+                num_manual = int(
+                    st.selectbox(
+                        "Number of Manual Transfers",
+                        [0, 1, 2, 3],
+                        key="num_manual_transfers",
+                    )
+                )
                 manual_pairs = []
                 running_squad = base_squad.copy()
 
@@ -1622,20 +1637,22 @@ with tab1:
                         int(r["id"]): f"{r['web_name']} ({r['Position']}, {r['Short']}, £{float(r['Price (£m)']):.1f}m)"
                         for _, r in running_squad.iterrows()
                     }
-                    default_out_idx = 0
-                    if idx_m == 0:
-                        for i_s, pid in enumerate(sell_options):
-                            if "mitchell" in str(running_squad[running_squad["id"] == pid]["web_name"].iloc[0]).lower():
-                                default_out_idx = i_s
-                                break
+                    default_out_id = sell_options[0] if sell_options else None
+                    for pid in sell_options:
+                        if "mitchell" in str(running_squad[running_squad["id"] == pid]["web_name"].iloc[0]).lower():
+                            default_out_id = pid
+                            break
+
+                    out_key = f"manual_out_{idx_m}"
+                    if out_key not in st.session_state or st.session_state[out_key] not in sell_options:
+                        st.session_state[out_key] = default_out_id
 
                     with c_out:
                         out_id = st.selectbox(
                             f"Transfer #{idx_m + 1} — Sell",
                             options=sell_options,
-                            index=default_out_idx,
                             format_func=lambda pid: sell_labels.get(pid, str(pid)),
-                            key=f"manual_out_{idx_m}",
+                            key=out_key,
                         )
                     out_pos = str(running_squad[running_squad["id"] == out_id]["Position"].iloc[0])
                     out_price = float(running_squad[running_squad["id"] == out_id]["Price (£m)"].iloc[0])
@@ -1650,21 +1667,23 @@ with tab1:
                         int(r["id"]): f"{r['web_name']} ({r['Short']}, £{float(r['Price (£m)']):.1f}m · {r['Next GW xP']} GW xP)"
                         for _, r in buy_pool.iterrows()
                     }
-                    default_in_idx = 0
-                    if idx_m == 0:
-                        for i_b, bid in enumerate(buy_options):
-                            b_name = str(buy_pool[buy_pool["id"] == bid]["web_name"].iloc[0]).lower()
-                            if "jacquet" in b_name:
-                                default_in_idx = i_b
-                                break
+                    default_in_id = buy_options[0] if buy_options else None
+                    for bid in buy_options:
+                        b_name = str(buy_pool[buy_pool["id"] == bid]["web_name"].iloc[0]).lower()
+                        if "jacquet" in b_name:
+                            default_in_id = bid
+                            break
+
+                    in_key = f"manual_in_{idx_m}"
+                    if in_key not in st.session_state or st.session_state[in_key] not in buy_options:
+                        st.session_state[in_key] = default_in_id
 
                     with c_in:
                         in_id = st.selectbox(
                             f"Transfer #{idx_m + 1} — Buy ({out_pos}, max £{out_price + bank_m:.1f}m)",
                             options=buy_options,
-                            index=default_in_idx,
                             format_func=lambda pid: buy_labels.get(pid, str(pid)),
-                            key=f"manual_in_{idx_m}",
+                            key=in_key,
                         )
 
                     manual_pairs.append((int(out_id), int(in_id)))
@@ -1705,7 +1724,6 @@ with tab1:
 
             flagged_mask = (active_squad["status"] != "a") | (active_squad["news"].fillna("").astype(str).str.strip() != "")
             flagged_count = int(flagged_mask.sum())
-            squad_value = float(active_squad["Price (£m)"].sum())
             active_ids = set(active_squad["id"].astype(int).tolist())
             candidates = players_df[~players_df["id"].isin(active_ids)].copy()
 
@@ -1959,9 +1977,13 @@ with tab3:
     section_title("Player explorer", "All players ranked by transfer score")
     f1, f2 = st.columns([2, 1])
     with f1:
-        pos_filter = st.multiselect("Filter Position", ["GKP", "DEF", "MID", "FWD"], default=["GKP", "DEF", "MID", "FWD"])
+        pos_filter = st.multiselect(
+            "Filter Position",
+            ["GKP", "DEF", "MID", "FWD"],
+            key="explorer_pos_filter",
+        )
     with f2:
-        max_price = st.slider("Max Price (£m)", 3.5, 16.0, 16.0, 0.1)
+        max_price = st.slider("Max Price (£m)", 3.5, 16.0, step=0.1, key="explorer_max_price")
 
     filtered = players_df[
         (players_df["Position"].isin(pos_filter)) & (players_df["Price (£m)"] <= max_price)
