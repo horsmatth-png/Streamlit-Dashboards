@@ -1565,15 +1565,15 @@ with st.container(border=True):
         )
         st.session_state["rival_player_ids"] = [int(pid) for pid in selected_rival_ids]
     with r_col2:
-        mode_choice = st.radio(
+        st.radio(
             "Decision Making Posture",
             options=["Chasing", "Top of Mini-League"],
             index=0 if league_mode == "Chasing" else 1,
             key="main_league_mode_radio",
+            on_change=lambda: st.session_state.update(
+                {"league_mode": st.session_state["main_league_mode_radio"]}
+            ),
         )
-        if mode_choice != st.session_state["league_mode"]:
-            st.session_state["league_mode"] = mode_choice
-            st.rerun()
         league_mode = st.session_state["league_mode"]
         if league_mode == "Chasing":
             st.caption("🎯 **Chasing:** Prioritizes differentials off rival core list + high upside to close the gap.")
