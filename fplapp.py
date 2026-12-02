@@ -88,7 +88,6 @@ html, body, .stApp, [class*="css"] { font-family: 'Inter', -apple-system, 'Segoe
 .stApp { background: var(--bg); color: var(--navy); }
 #MainMenu, footer, [data-testid="stDecoration"] { display: none !important; visibility: hidden; }
 
-/* Keep Streamlit header and sidebar toggle accessible on all screen sizes */
 header[data-testid="stHeader"] {
   background: rgba(255, 255, 255, 0.95) !important;
   backdrop-filter: blur(6px);
@@ -218,7 +217,8 @@ def fdr_style(fdr) -> tuple:
         return FDR_COLORS[3]
 
 
-def render_nav(gw: int) -> str:
+def render_nav(gw: int, league_mode: str = "Chasing") -> str:
+    mode_badge = "Catch-Up Mode" if league_mode == "Chasing" else "Protect Lead"
     return compact_html(
         f"""
 <div class="ffh-nav">
@@ -226,7 +226,7 @@ def render_nav(gw: int) -> str:
   <div class="ffh-links">
     <span class="on">My Team</span><span>Fixture Ticker</span><span>Player Explorer</span>
   </div>
-  <div class="ffh-cta"><span class="ffh-pill ghost">GW{gw}</span><span class="ffh-pill solid">AI Coach</span></div>
+  <div class="ffh-cta"><span class="ffh-pill ghost">GW{gw}</span><span class="ffh-pill solid">{html.escape(mode_badge)}</span></div>
 </div>
 """
     )
@@ -239,7 +239,7 @@ def render_hero(gw: int, deadline_text: str) -> str:
 <div class="ffh-hero">
   <div class="ffh-eyebrow">Gameweek {gw}{dl}</div>
   <h1>Rate your team. Make the right transfer.</h1>
-  <p>Best XI, formation, captaincy picks, manual transfer ratings and AI coach advice.</p>
+  <p>Best XI, formation, captaincy picks, mini-league differentials and AI coach advice.</p>
 </div>
 """
     )
@@ -310,11 +310,28 @@ def project_points(row) -> float:
     return round(total, 1)
 
 
-def pick_best_xi_and_captain(squad_df: pd.DataFrame) -> dict:
+def pick_best_xi_and_captain(squad_df: pd.DataFrame, league_mode: str = "Chasing", rival_ids: set = None) -> dict:
+    rival_ids = rival_ids or set()
     df = squad_df.copy()
     df["gw_xp_num"] = pd.to_numeric(df["Next GW xP"], errors="coerce").fillna(0.0)
     df["xp_num"] = pd.to_numeric(df["xP"], errors="coerce").fillna(0.0)
-    df["sel_score"] = 0.7 * df["gw_xp_num"] + 0.3 * df["xp_num"]
+    df["is_rival_core"] = df["id"].isin(rival_ids)
+
+    if league_mode == "Chasing":
+        # Reward higher ceiling/xP and non-rival differential upside
+        df["sel_score"] = (
+            0.65 * df["gw_xp_num"]
+            + 0.35 * df["xp_num"]
+            + df["is_rival_core"].map(lambda r: -0.25 if r else 0.35)
+        )
+    else:
+        # Top of mini-league: prioritize steady minutes/GW xP and cover rival core threats
+        df["sel_score"] = (
+            0.75 * df["gw_xp_num"]
+            + 0.25 * df["xp_num"]
+            + 0.8 * df["minutes_share"]
+            + df["is_rival_core"].map(lambda r: 0.35 if r else 0.0)
+        )
 
     by_pos = {
         pos: df[df["Position"] == pos].sort_values(["sel_score", "form_num"], ascending=[False, False])
@@ -357,7 +374,15 @@ def pick_best_xi_and_captain(squad_df: pd.DataFrame) -> dict:
         bench_df = best_choice["bench_df"]
         formation = best_choice["formation"]
 
-    cap_ranked = xi_df.sort_values(["gw_xp_num", "form_num", "ict_num"], ascending=[False, False, False])
+    cap_df = xi_df.copy()
+    if league_mode == "Chasing":
+        # Give non-rival players a small upside nudge for catch-up variance
+        cap_df["cap_score"] = cap_df["gw_xp_num"] + 0.15 * cap_df["xp_num"] + cap_df["is_rival_core"].map(lambda r: 0.0 if r else 0.4)
+    else:
+        # Top of league: lean toward high xP + rival cover to protect lead
+        cap_df["cap_score"] = cap_df["gw_xp_num"] + 0.1 * cap_df["xp_num"] + cap_df["is_rival_core"].map(lambda r: 0.35 if r else 0.0)
+
+    cap_ranked = cap_df.sort_values(["cap_score", "form_num", "ict_num"], ascending=[False, False, False])
     cap_row = cap_ranked.iloc[0]
     vc_row = cap_ranked.iloc[1] if len(cap_ranked) > 1 else cap_row
 
@@ -387,7 +412,6 @@ def apply_manual_transfers(
     manual_pairs: list,
     bank_m: float,
 ) -> tuple:
-    """Applies manual (out_id, in_id) swaps to squad_df and returns (updated_df, updated_bank, move_records)."""
     updated_df = base_squad_df.copy()
     bank = float(bank_m)
     records = []
@@ -509,13 +533,16 @@ def build_transfer_plan(
     horizon: int,
     cap_slot=None,
     max_moves: int = 3,
+    league_mode: str = "Chasing",
+    rival_ids: set = None,
 ) -> dict:
+    rival_ids = rival_ids or set()
     squad = [dict(e) for e in entries]
     ceiling = compute_ceiling(all_players_df, squad)
     base = compute_team_rating(squad, cap_slot, ceiling)
     current = base["rating"]
     current_info = base
-    min_xp_gain = MIN_XP_GAIN_PER_GW * horizon
+    min_xp_gain = (0.15 if league_mode == "Chasing" else MIN_XP_GAIN_PER_GW) * horizon
 
     clubs = {}
     for e in squad:
@@ -550,7 +577,17 @@ def build_transfer_plan(
             if cand.empty:
                 continue
 
-            pick = cand.sort_values("xP", ascending=False).iloc[0]
+            if league_mode == "Chasing":
+                # Prefer strong xP players NOT owned by rivals (differentials)
+                pick = cand.assign(
+                    _rank=cand["xP"] + cand["id"].map(lambda pid: -0.6 if pid in rival_ids else 0.8)
+                ).sort_values(["_rank", "xP"], ascending=[False, False]).iloc[0]
+            else:
+                # Top of league: prefer strong xP and cover rival threats
+                pick = cand.assign(
+                    _rank=cand["xP"] + cand["id"].map(lambda pid: 0.7 if pid in rival_ids else 0.0)
+                ).sort_values(["_rank", "xP"], ascending=[False, False]).iloc[0]
+
             trial = [dict(x) for x in squad]
             trial[idx].update(
                 id=int(pick["id"]),
@@ -585,6 +622,7 @@ def build_transfer_plan(
             "after": best["info"]["rating"],
             "delta": best["gain"],
             "in_flagged": in_e["flagged"],
+            "is_rival_core": int(in_e["id"]) in rival_ids,
         })
         clubs[out_e["team"]] -= 1
         clubs[in_e["team"]] = clubs.get(in_e["team"], 0) + 1
@@ -667,7 +705,9 @@ def render_rating_panel(res: dict) -> str:
     for i, m in enumerate(moves, start=1):
         label = f"{i}. {html.escape(m['sell'])} → {html.escape(m['buy'])}"
         sub = f"{m['pos']} · £{m['sell_price']:.1f}m → £{m['buy_price']:.1f}m · {m['buy_xp'] - m['sell_xp']:+.1f} pts"
-        if m["in_flagged"]:
+        if m.get("is_rival_core"):
+            sub += " · covers rival core"
+        elif m["in_flagged"]:
             sub += " · check news"
         rows.append(row(label, sub, m["before"], m["after"]))
     if moves:
@@ -882,6 +922,63 @@ def min_max_norm(series: pd.Series) -> pd.Series:
     return ((series - series.min()) / span) * 100.0
 
 
+def build_differential_picks(
+    candidates_df: pd.DataFrame,
+    squad_df: pd.DataFrame,
+    bank_m: float,
+    max_per_club: int,
+    my_clubs: dict,
+    rival_ids: set,
+    league_mode: str,
+) -> pd.DataFrame:
+    """Ranks candidate players by differential/catch-up or lead-protection value."""
+    pool = candidates_df[candidates_df["status"].fillna("a") == "a"].copy()
+    if pool.empty:
+        return pd.DataFrame()
+
+    pool["sel_num"] = pd.to_numeric(pool.get("selected_by_percent", 0.0), errors="coerce").fillna(0.0)
+    pool["in_rival_core"] = pool["id"].isin(rival_ids)
+    # Low ownership boost (higher when ownership is low, capped cleanly)
+    pool["low_own_pts"] = (25.0 - pool["sel_num"].clip(0.0, 25.0)) * 1.4
+    pool["xp_norm"] = min_max_norm(pool["xP"])
+    pool["gw_xp_norm"] = min_max_norm(pool["Next GW xP"])
+    pool["fx_norm"] = min_max_norm(pool["Fixture Swing Score"].fillna(50.0))
+
+    if league_mode == "Chasing":
+        # Catch-up: prioritize high xP + fixture swing + differential (not on rival core + lower ownership)
+        pool["Diff Score"] = (
+            0.38 * pool["xp_norm"]
+            + 0.22 * pool["gw_xp_norm"]
+            + 0.20 * pool["fx_norm"]
+            + 0.20 * pool["low_own_pts"]
+            + pool["in_rival_core"].map(lambda r: -12.0 if r else 8.0)
+        ).round(1)
+        pool["Angle"] = pool.apply(
+            lambda r: "Rival Core (Avoid for Diff)" if r["in_rival_core"] else ("True Diff (<10% Own)" if r["sel_num"] < 10 else "Pivot / Upside"),
+            axis=1,
+        )
+    else:
+        # Top of league: balance reliability/xP and cover high-threat rival core picks
+        pool["Diff Score"] = (
+            0.40 * pool["gw_xp_norm"]
+            + 0.25 * pool["xp_norm"]
+            + 0.15 * (pool["minutes_share"] * 100.0)
+            + 0.10 * pool["fx_norm"]
+            + pool["in_rival_core"].map(lambda r: 14.0 if r else 0.0)
+        ).round(1)
+        pool["Angle"] = pool.apply(
+            lambda r: "Rival Core Cover" if r["in_rival_core"] else ("Safe Minutes + xP" if r["minutes_share"] >= 0.75 else "Upside Punt"),
+            axis=1,
+        )
+
+    # Check if affordable with current bank + cheapest same-position squad player
+    cheapest_by_pos = squad_df.groupby("Position")["Price (£m)"].max().to_dict()
+    pool["Max Afford (£m)"] = pool["Position"].map(lambda p: round(float(cheapest_by_pos.get(p, 0.0)) + float(bank_m), 1))
+    pool["Affordable Now"] = pool["Price (£m)"] <= pool["Max Afford (£m)"] + 1e-9
+
+    return pool.sort_values("Diff Score", ascending=False)
+
+
 def build_guarded_shortlist(
     squad_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
@@ -889,7 +986,11 @@ def build_guarded_shortlist(
     max_per_club: int,
     my_clubs: dict,
     min_gain: float = 10.0,
+    league_mode: str = "Chasing",
+    rival_ids: set = None,
 ) -> list:
+    rival_ids = rival_ids or set()
+    effective_min_gain = max(5.0, min_gain - 3.0) if league_mode == "Chasing" else min_gain + 2.0
     shortlist = []
 
     for _, out_row in squad_df.sort_values("Transfer Score", ascending=True).iterrows():
@@ -904,7 +1005,7 @@ def build_guarded_shortlist(
             (candidates_df["Position"] == out_row["Position"])
             & (candidates_df["Price (£m)"] <= max_buy_price)
             & (candidates_df["Price (£m)"] >= min_buy_price)
-            & (candidates_df["Transfer Score"] >= out_row["Transfer Score"] + min_gain)
+            & (candidates_df["Transfer Score"] >= out_row["Transfer Score"] + effective_min_gain)
             & (candidates_df["status"].fillna("a") == "a")
         ].copy()
 
@@ -914,10 +1015,15 @@ def build_guarded_shortlist(
             if c_row["team"] == out_row["team"]:
                 current_cnt -= 1
             if current_cnt < max_per_club:
-                valid_cands.append(c_row)
+                row_copy = c_row.copy()
+                if league_mode == "Chasing":
+                    row_copy["_adj_score"] = float(c_row["Transfer Score"]) + (8.0 if int(c_row["id"]) not in rival_ids else -6.0)
+                else:
+                    row_copy["_adj_score"] = float(c_row["Transfer Score"]) + (8.0 if int(c_row["id"]) in rival_ids else 0.0)
+                valid_cands.append(row_copy)
 
         if valid_cands:
-            best_in = pd.DataFrame(valid_cands).sort_values("Transfer Score", ascending=False).iloc[0]
+            best_in = pd.DataFrame(valid_cands).sort_values("_adj_score", ascending=False).iloc[0]
             shortlist.append({
                 "Sell": f"{out_row['web_name']} ({out_row['Short']}, £{out_price:.1f}m)",
                 "Buy": f"{best_in['web_name']} ({best_in['Short']}, £{float(best_in['Price (£m)']):.1f}m)",
@@ -925,6 +1031,7 @@ def build_guarded_shortlist(
                 "Out Score": out_row["Transfer Score"],
                 "In Score": best_in["Transfer Score"],
                 "Score Gain": round(float(best_in["Transfer Score"]) - float(out_row["Transfer Score"]), 1),
+                "Rival Tag": "Rival Core" if int(best_in["id"]) in rival_ids else "Differential",
                 "In Status": best_in.get("status", "a"),
                 "New Fixture Run": best_in["Upcoming Run"],
             })
@@ -1130,6 +1237,7 @@ def _compact_player_list(df: pd.DataFrame) -> list:
             "form": r["form_num"],
             "gw_xp": r.get("Next GW xP", 0.0),
             "xp": r["xP"],
+            "own_pct": r.get("selected_by_percent", ""),
             "next_fx": r["Next Fixture"],
             "fx": r["Upcoming Run"],
         }
@@ -1175,6 +1283,10 @@ def run_groq_coach_briefing(
     bank_m: float,
     free_transfers: int,
     max_per_club: int,
+    league_mode: str,
+    rival_core_names: list,
+    unowned_rival_threats: list,
+    diff_candidates_df: pd.DataFrame,
     best_xi_info: dict,
     squad_df: pd.DataFrame,
     candidates_df: pd.DataFrame,
@@ -1189,8 +1301,9 @@ def run_groq_coach_briefing(
     top_cands_df = (
         candidates_df[candidates_df["status"].fillna("a") == "a"]
         .sort_values("xP", ascending=False)
-        .head(12)
+        .head(10)
     )
+    top_diff_df = diff_candidates_df.head(8) if not diff_candidates_df.empty else pd.DataFrame()
     flagged_squad = [
         {
             "name": r["web_name"],
@@ -1212,9 +1325,13 @@ def run_groq_coach_briefing(
     payload = {
         "gw": target_gw,
         "weeks": horizon,
+        "league_mode": league_mode,
         "bank": bank_m,
         "free_transfers": free_transfers,
         "club_cap": max_per_club,
+        "rival_core_players": rival_core_names[:20],
+        "unowned_rival_threats": unowned_rival_threats[:12],
+        "top_diff_targets": _compact_player_list(top_diff_df) if not top_diff_df.empty else [],
         "best_formation": best_xi_info["formation"],
         "suggested_cap": f"{cap_name} ({cap_club}, {cap_fx})",
         "suggested_vc": f"{vc_name} ({vc_club})",
@@ -1229,20 +1346,27 @@ def run_groq_coach_briefing(
         "focus": custom_focus.strip()[:100],
     }
 
+    mode_rule = (
+        "User is CHASING in mini-leagues: emphasize high-upside differentials not in rival_core_players, "
+        "controlled variance, and smart catch-up pivots without reckless hits."
+        if league_mode == "Chasing"
+        else "User is TOP OF MINI-LEAGUE: emphasize protecting the lead, covering dangerous unowned_rival_threats, "
+        "and prioritizing reliable minutes/xP over high-risk punts."
+    )
+
     system_prompt = (
-        "You are a sharp, concise FPL coach. Keep every point brief and grounded in the data. "
-        "Respect available free transfers, budget + bank, club cap, and injury/news flags. "
-        "Evaluate any manual transfers alongside model suggestions."
+        "You are a sharp, concise FPL mini-league strategist. Keep every point brief and grounded in the data. "
+        f"{mode_rule} Respect free transfers, budget + bank, club cap, and injury/news flags."
     )
 
     user_prompt = (
-        f"GW{target_gw} ({horizon}w). Give concise sections:\n"
-        "**Captain & VC**: Best pick + 1 short sentence.\n"
-        "**Best XI & Formation**: Confirm formation + 1 short sentence on key start/bench call.\n"
-        "**News to Watch**: Bullet any injury/doubt/news affecting squad players (or 'No major squad flags').\n"
-        "**Manual & Suggested Transfers**: Rate manual moves if present and list up to 3 transfer bullets (or Hold).\n"
+        f"GW{target_gw} ({horizon}w) · Mode: {league_mode}. Give concise sections:\n"
+        "**Mini-League Posture & Rival Threats**: How {league_mode} shapes GW{target_gw} + biggest unowned rival threats.\n"
+        "**Best Differentials to Target**: Up to 3 specific differential/cover targets with why they fit {league_mode}.\n"
+        "**Captain & VC**: Best pick + 1 short sentence tailored to {league_mode}.\n"
+        "**Best XI, News & Transfers**: Formation/lineup note, squad flags (or 'No major squad flags'), and manual/model transfer verdict.\n"
         f"{json.dumps(payload, separators=(',', ':'), default=str)}"
-    )
+    ).format(league_mode=league_mode, target_gw=target_gw, horizon=horizon)
 
     kwargs = {
         "model": model_name,
@@ -1251,7 +1375,7 @@ def run_groq_coach_briefing(
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.2,
-        "max_tokens": 2000,
+        "max_tokens": 2200,
     }
     if "gpt-oss" in model_name.lower():
         kwargs["reasoning_effort"] = "low"
@@ -1269,10 +1393,7 @@ teams_df = pd.DataFrame(bootstrap["teams"])
 pos_map = {et["id"]: et["singular_name_short"] for et in bootstrap["element_types"]}
 players_df = pd.DataFrame(bootstrap["elements"])
 
-st.markdown(render_nav(active_gw), unsafe_allow_html=True)
-st.markdown(render_hero(active_gw, get_next_deadline_text(bootstrap["events"])), unsafe_allow_html=True)
-
-# Sync session state for mobile-friendly quick setup + sidebar controls
+# Initialize session state for controls + mini-league rivals + league mode
 if "manager_id_input" not in st.session_state:
     st.session_state["manager_id_input"] = ""
 if "gw_override" not in st.session_state:
@@ -1289,6 +1410,10 @@ if "max_per_club" not in st.session_state:
     st.session_state["max_per_club"] = 3
 if "min_score_gain" not in st.session_state:
     st.session_state["min_score_gain"] = 12.0
+if "league_mode" not in st.session_state:
+    st.session_state["league_mode"] = "Chasing"
+if "rival_player_ids" not in st.session_state:
+    st.session_state["rival_player_ids"] = []
 if "ai_focus" not in st.session_state:
     st.session_state["ai_focus"] = ""
 
@@ -1296,7 +1421,19 @@ env_groq_key = get_default_groq_key()
 if "groq_api_key" not in st.session_state:
     st.session_state["groq_api_key"] = env_groq_key
 
+st.markdown(render_nav(active_gw, st.session_state["league_mode"]), unsafe_allow_html=True)
+st.markdown(render_hero(active_gw, get_next_deadline_text(bootstrap["events"])), unsafe_allow_html=True)
+
 with st.sidebar:
+    st.header("Mini-League Strategy")
+    st.radio(
+        "League Position Mode",
+        options=["Chasing", "Top of Mini-League"],
+        key="league_mode",
+        help="Chasing boosts differential upside to catch up; Top of Mini-League prioritizes covering rival threats and protecting your lead.",
+    )
+
+    st.divider()
     st.header("Your Team & Weights")
     st.text_input("FPL Manager ID", key="manager_id_input")
     st.number_input("Gameweek Override (0 = Next GW)", min_value=0, max_value=38, step=1, key="gw_override")
@@ -1323,24 +1460,47 @@ with st.sidebar:
     groq_model = st.selectbox("Groq Model", available_models, index=0)
     st.text_input(
         "Optional Prompt Focus",
-        placeholder="e.g. Rate Mitchell to Jacquet, safe captain",
+        placeholder="e.g. Differentials to gain 25 pts on leader",
         key="ai_focus",
     )
 
-# Mobile & quick-access bar right at top of main content so users never get stuck if sidebar is collapsed
-with st.expander("Quick Setup: Manager ID, Bank & AI Key (Mobile & Desktop)", expanded=not st.session_state["manager_id_input"].strip()):
-    q1, q2, q3 = st.columns([2, 1, 2])
+# Mobile & quick-access bar right at top of main content
+with st.expander("Quick Setup: Manager ID, League Mode, Bank & AI Key", expanded=not st.session_state["manager_id_input"].strip()):
+    q1, q2, q3, q4 = st.columns([2, 1.5, 1, 2])
     with q1:
-        st.text_input("FPL Manager ID", key="mobile_manager_id_sync", value=st.session_state["manager_id_input"],
-                      on_change=lambda: st.session_state.update({"manager_id_input": st.session_state["mobile_manager_id_sync"]}))
+        st.text_input(
+            "FPL Manager ID",
+            key="mobile_manager_id_sync",
+            value=st.session_state["manager_id_input"],
+            on_change=lambda: st.session_state.update({"manager_id_input": st.session_state["mobile_manager_id_sync"]}),
+        )
     with q2:
-        st.number_input("Bank (£m)", min_value=0.0, max_value=30.0, step=0.1, key="mobile_bank_sync",
-                        value=float(st.session_state["bank_m"]),
-                        on_change=lambda: st.session_state.update({"bank_m": st.session_state["mobile_bank_sync"]}))
+        mode_idx = 0 if st.session_state["league_mode"] == "Chasing" else 1
+        st.selectbox(
+            "League Mode",
+            options=["Chasing", "Top of Mini-League"],
+            index=mode_idx,
+            key="mobile_league_mode_sync",
+            on_change=lambda: st.session_state.update({"league_mode": st.session_state["mobile_league_mode_sync"]}),
+        )
     with q3:
-        st.text_input("Groq API Key", type="password", key="mobile_groq_sync",
-                      value=st.session_state["groq_api_key"],
-                      on_change=lambda: st.session_state.update({"groq_api_key": st.session_state["mobile_groq_sync"]}))
+        st.number_input(
+            "Bank (£m)",
+            min_value=0.0,
+            max_value=30.0,
+            step=0.1,
+            key="mobile_bank_sync",
+            value=float(st.session_state["bank_m"]),
+            on_change=lambda: st.session_state.update({"bank_m": st.session_state["mobile_bank_sync"]}),
+        )
+    with q4:
+        st.text_input(
+            "Groq API Key",
+            type="password",
+            key="mobile_groq_sync",
+            value=st.session_state["groq_api_key"],
+            on_change=lambda: st.session_state.update({"groq_api_key": st.session_state["mobile_groq_sync"]}),
+        )
     if env_groq_key:
         st.caption("✅ GROQ_API_KEY loaded from Streamlit Secrets")
 
@@ -1353,6 +1513,7 @@ bank_m = float(st.session_state["bank_m"])
 free_transfers = int(st.session_state["free_transfers"])
 max_per_club = int(st.session_state["max_per_club"])
 min_score_gain = float(st.session_state["min_score_gain"])
+league_mode = st.session_state["league_mode"]
 groq_api_key = st.session_state["groq_api_key"]
 ai_focus = st.session_state["ai_focus"]
 
@@ -1388,6 +1549,45 @@ players_df["ppg_num"] = pd.to_numeric(ppg_source, errors="coerce").fillna(0.0)
 players_df["minutes_share"] = (pd.to_numeric(players_df["minutes"], errors="coerce").fillna(0.0) / (90.0 * finished_gws)).clip(0, 1)
 players_df["Next GW xP"] = players_df.apply(next_gw_xp, axis=1)
 players_df["xP"] = players_df.apply(project_points, axis=1)
+
+# Mini-League Rival Core Player List Builder (available in My Team & AI Coach)
+section_title("Mini-League Rivals & Strategy", f"Mode: {league_mode} · Add main players your mini-league rivals own")
+with st.container(border=True):
+    r_col1, r_col2 = st.columns([2, 1])
+    with r_col1:
+        player_lookup_df = players_df.sort_values(["total_points", "xP"], ascending=[False, False])
+        all_player_ids = player_lookup_df["id"].astype(int).tolist()
+        player_label_map = {
+            int(r["id"]): f"{r['web_name']} ({r['Position']}, {r['Short']}, £{float(r['Price (£m)']):.1f}m)"
+            for _, r in player_lookup_df.iterrows()
+        }
+        valid_saved_ids = [pid for pid in st.session_state["rival_player_ids"] if pid in player_label_map]
+        selected_rival_ids = st.multiselect(
+            "Main Players Owned by Mini-League Rivals",
+            options=all_player_ids,
+            default=valid_saved_ids,
+            format_func=lambda pid: player_label_map.get(pid, str(pid)),
+            placeholder="Search and select players your rivals own (e.g. Haaland, Saka, Palmer...)",
+        )
+        st.session_state["rival_player_ids"] = [int(pid) for pid in selected_rival_ids]
+    with r_col2:
+        mode_choice = st.radio(
+            "Decision Making Posture",
+            options=["Chasing", "Top of Mini-League"],
+            index=0 if league_mode == "Chasing" else 1,
+            key="main_league_mode_radio",
+        )
+        if mode_choice != st.session_state["league_mode"]:
+            st.session_state["league_mode"] = mode_choice
+            st.rerun()
+        league_mode = st.session_state["league_mode"]
+        if league_mode == "Chasing":
+            st.caption("🎯 **Chasing:** Prioritizes differentials off rival core list + high upside to close the gap.")
+        else:
+            st.caption("🛡️ **Top of Mini-League:** Prioritizes high-minutes reliability + covering dangerous rival core picks.")
+
+rival_ids_set = set(st.session_state["rival_player_ids"])
+rival_core_names = [player_label_map[pid] for pid in st.session_state["rival_player_ids"] if pid in player_label_map]
 
 tab1, tab2, tab3 = st.tabs(["My Team", "Fixture Ticker", "Player Explorer"])
 
@@ -1503,7 +1703,7 @@ with tab1:
                         f"Bank `{mv['bank_delta']:+.1f}m`, Next GW xP `{mv['gw_xp_delta']:+.1f}`, Horizon xP `{mv['xp_delta']:+.1f}`."
                     )
 
-            best_xi_info = pick_best_xi_and_captain(active_squad)
+            best_xi_info = pick_best_xi_and_captain(active_squad, league_mode=league_mode, rival_ids=rival_ids_set)
             best_xi = best_xi_info["starting_xi"]
             best_bench = best_xi_info["bench_xi"]
             cap_row = best_xi_info["captain"]
@@ -1512,11 +1712,38 @@ with tab1:
             flagged_mask = (active_squad["status"] != "a") | (active_squad["news"].fillna("").astype(str).str.strip() != "")
             flagged_count = int(flagged_mask.sum())
             squad_value = float(active_squad["Price (£m)"].sum())
-            active_ids = active_squad["id"].tolist()
+            active_ids = set(active_squad["id"].astype(int).tolist())
             candidates = players_df[~players_df["id"].isin(active_ids)].copy()
 
+            # Rival threats you do not own
+            unowned_rival_df = players_df[
+                (players_df["id"].isin(rival_ids_set)) & (~players_df["id"].isin(active_ids))
+            ].sort_values(["Next GW xP", "xP"], ascending=[False, False])
+            unowned_rival_threats = [
+                f"{r['web_name']} ({r['Position']}, {r['Short']}, £{float(r['Price (£m)']):.1f}m · {r['Next GW xP']} GW xP)"
+                for _, r in unowned_rival_df.iterrows()
+            ]
+            my_clubs = active_squad["team"].value_counts().to_dict()
+            diff_df = build_differential_picks(
+                candidates_df=candidates,
+                squad_df=active_squad,
+                bank_m=updated_bank,
+                max_per_club=max_per_club,
+                my_clubs=my_clubs,
+                rival_ids=rival_ids_set,
+                league_mode=league_mode,
+            )
+
             plan_result = build_transfer_plan(
-                after_entries, candidates, players_df, updated_bank, max_per_club, horizon, cap_slot
+                after_entries,
+                candidates,
+                players_df,
+                updated_bank,
+                max_per_club,
+                horizon,
+                cap_slot,
+                league_mode=league_mode,
+                rival_ids=rival_ids_set,
             )
             plan_result["base"]["rating"] = after_rating
             plan_result["base"]["team_xp"] = after_rating_info["team_xp"]
@@ -1532,24 +1759,62 @@ with tab1:
                 )
             )
 
-            section_title(f"Manager {mgr_id}", f"Optimal setup for GW{target_gw} (picks from GW{loaded_gw})")
+            section_title(f"Manager {mgr_id}", f"{league_mode} setup for GW{target_gw} (picks from GW{loaded_gw})")
             st.markdown(
                 render_stats(
                     [
                         ("Best captain", f"{cap_row['web_name']}", f"{cap_row['Short']} {cap_row['Next Fixture']} · VC: {vc_row['web_name']}"),
                         ("Best formation", f"{best_xi_info['formation']}", f"XI xP: {best_xi['Next GW xP'].sum():.1f} GW{target_gw}"),
                         ("Team rating", f"{after_rating:.1f}/100", rating_sub),
-                        ("Squad & bank", f"£{squad_value:.1f}m", f"Bank: £{updated_bank:.1f}m · {free_transfers} FT"),
+                        ("Rival threats", f"{len(unowned_rival_threats)}", f"Of {len(rival_ids_set)} rival core · Bank £{updated_bank:.1f}m"),
                     ]
                 ),
                 unsafe_allow_html=True,
             )
 
-            section_title("Best XI & Captaincy", f"Recommended {best_xi_info['formation']} lineup for GW{target_gw}")
+            if unowned_rival_threats:
+                st.warning(
+                    "**Unowned Rival Core Threats:** " + " · ".join(unowned_rival_threats[:6])
+                )
+
+            section_title("Best XI & Captaincy", f"Recommended {best_xi_info['formation']} lineup ({league_mode} bias) for GW{target_gw}")
             st.markdown(
                 render_pitch_html(best_xi, best_bench, int(cap_row["id"]), int(vc_row["id"])),
                 unsafe_allow_html=True,
             )
+
+            section_title(
+                "Mini-League Differentials & Targets",
+                "Catch-up differentials off rival list" if league_mode == "Chasing" else "Lead-protection & rival cover picks",
+            )
+            if not diff_df.empty:
+                st.dataframe(
+                    diff_df[
+                        [
+                            "web_name",
+                            "Position",
+                            "Short",
+                            "Price (£m)",
+                            "selected_by_percent",
+                            "Next GW xP",
+                            "xP",
+                            "Fixture Swing Score",
+                            "Diff Score",
+                            "Angle",
+                            "Upcoming Run",
+                        ]
+                    ]
+                    .rename(
+                        columns={
+                            "web_name": "Player",
+                            "Short": "Club",
+                            "selected_by_percent": "Own %",
+                        }
+                    )
+                    .head(12),
+                    width="stretch",
+                    hide_index=True,
+                )
 
             section_title("Squad news & availability", f"{flagged_count} flagged player(s) in squad")
             flagged_df = active_squad[flagged_mask]
@@ -1592,10 +1857,11 @@ with tab1:
             section_title("Team rating", "Your updated squad out of 100, and what further transfers add")
             st.markdown(render_rating_panel(plan_result), unsafe_allow_html=True)
 
-            my_clubs = active_squad["team"].value_counts().to_dict()
             section_title("Squad metrics & projections", "Weakest links first")
+            squad_disp = active_squad.copy()
+            squad_disp["Rival Core"] = squad_disp["id"].isin(rival_ids_set).map({True: "Yes", False: "No"})
             st.dataframe(
-                active_squad[
+                squad_disp[
                     [
                         "web_name",
                         "Position",
@@ -1606,6 +1872,7 @@ with tab1:
                         "Transfer Score",
                         "Next GW xP",
                         "xP",
+                        "Rival Core",
                         "status",
                         "Upcoming Run",
                     ]
@@ -1623,25 +1890,27 @@ with tab1:
                 max_per_club=max_per_club,
                 my_clubs=my_clubs,
                 min_gain=min_score_gain,
+                league_mode=league_mode,
+                rival_ids=rival_ids_set,
             )
 
-            section_title("Transfer targets", "Guarded metric shortlist — candidate upgrades only")
+            section_title("Transfer targets", f"Guarded metric shortlist — {league_mode} mode")
             if shortlist:
                 st.dataframe(
-                    pd.DataFrame(shortlist)[["Sell", "Buy", "Pos", "Out Score", "In Score", "Score Gain", "New Fixture Run"]],
+                    pd.DataFrame(shortlist)[["Sell", "Buy", "Pos", "Out Score", "In Score", "Score Gain", "Rival Tag", "New Fixture Run"]],
                     width="stretch",
                     hide_index=True,
                 )
             else:
                 st.success("No clear metric upgrades above your threshold—your current squad looks solid to hold.")
 
-            section_title("AI Coach Briefing", "Captaincy, Best XI, Squad News & Transfers")
+            section_title("AI Coach Briefing", f"Captaincy, Differentials, Squad News & Transfers ({league_mode})")
             with st.container(border=True):
                 ai_col1, ai_col2 = st.columns([1, 3])
                 with ai_col1:
                     run_ai = st.button("Generate AI Coach Briefing", type="primary", width="stretch")
                 with ai_col2:
-                    st.caption("Covers best captain, best formation/XI, squad news to watch, manual swap review & transfers.")
+                    st.caption(f"Tailored to **{league_mode}** mode, your rival core list, unowned rival threats, and differential metrics.")
 
                 if run_ai:
                     if not groq_api_key.strip():
@@ -1657,6 +1926,10 @@ with tab1:
                                     bank_m=updated_bank,
                                     free_transfers=free_transfers,
                                     max_per_club=max_per_club,
+                                    league_mode=league_mode,
+                                    rival_core_names=rival_core_names,
+                                    unowned_rival_threats=unowned_rival_threats,
+                                    diff_candidates_df=diff_df,
                                     best_xi_info=best_xi_info,
                                     squad_df=active_squad,
                                     candidates_df=candidates,
@@ -1676,7 +1949,7 @@ with tab1:
             st.error(f"Could not pull picks for Manager ID `{mgr_id}`. {err_msg or ''}")
             st.caption("Tip: Check your ID in the FPL browser URL (it's the number after `/entry/`), and try setting **Gameweek Override** in the sidebar.")
     else:
-        st.info("Enter your **FPL Manager ID** in the Quick Setup box above (or the sidebar) to pull your live squad, simulate manual transfers like Mitchell → Jacquet, and get your GW13 plan.")
+        st.info("Enter your **FPL Manager ID** in the Quick Setup box above (or the sidebar) to pull your live squad, analyze mini-league differentials, and get your GW13 plan.")
 
 with tab2:
     section_title("Fixture ticker", f"Next {horizon} gameweeks from GW{target_gw}, best fixture swing first")
