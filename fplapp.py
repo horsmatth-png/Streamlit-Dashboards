@@ -72,6 +72,8 @@ VALID_FORMATIONS = [
     (5, 4, 1),
 ]
 
+SQUAD_QUOTAS = {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}
+
 THEME_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 :root {
@@ -277,21 +279,40 @@ def availability_factor(status, chance) -> float:
     return {"a": 1.0, "d": 0.75}.get(str(status), 0.0)
 
 
-def next_gw_xp(row) -> float:
+def calc_gw_xp_for_row(row, gw_num: int) -> float:
     fixtures = row.get("Fixture List")
     if not isinstance(fixtures, list) or not fixtures:
         return 0.0
-    first_gw = fixtures[0][0]
     base = 0.5 * float(row["form_num"]) + 0.5 * float(row["ppg_num"])
     reliability = 0.3 + 0.7 * float(row["minutes_share"])
     avail = availability_factor(row.get("status", "a"), row.get("chance_of_playing_next_round"))
     total = 0.0
     for gw, fdr in fixtures:
-        if gw != first_gw:
+        if gw != gw_num:
             continue
         fixture_adj = 1.0 + 0.12 * (3 - int(fdr))
         total += base * reliability * fixture_adj * avail
     return round(total, 1)
+
+
+def get_gw_fixture_summary(row, gw_num: int) -> tuple:
+    fixtures = row.get("Fixture List")
+    if not isinstance(fixtures, list) or not fixtures:
+        return "—", 3, 0
+    matched = [(gw, int(fdr)) for gw, fdr in fixtures if gw == gw_num]
+    if not matched:
+        return "Blank", 3, 0
+    fdrs = [fdr for _, fdr in matched]
+    label = f"DGW ({len(matched)}x)" if len(matched) > 1 else f"FDR {fdrs[0]}"
+    return label, min(fdrs), len(matched)
+
+
+def next_gw_xp(row) -> float:
+    fixtures = row.get("Fixture List")
+    if not isinstance(fixtures, list) or not fixtures:
+        return 0.0
+    first_gw = fixtures[0][0]
+    return calc_gw_xp_for_row(row, first_gw)
 
 
 def project_points(row) -> float:
@@ -407,6 +428,320 @@ def pick_best_xi_and_captain(squad_df: pd.DataFrame, league_mode: str = "Chasing
         "captain": cap_row,
         "vice_captain": vc_row,
         "cap_candidates": cap_ranked.head(3),
+    }
+
+
+def _select_optimal_15_squad(
+    pool_df: pd.DataFrame,
+    budget_m: float,
+    max_per_club: int,
+    score_col: str,
+    league_mode: str = "Chasing",
+    rival_ids: set = None,
+) -> pd.DataFrame:
+    """Greedy budget- and club-cap-constrained 15-man squad selector (2 GKP, 5 DEF, 5 MID, 3 FWD)."""
+    rival_ids = rival_ids or set()
+    df = pool_df[pool_df["status"].fillna("a") == "a"].copy()
+    if df.empty:
+        return pd.DataFrame()
+
+    df["_val"] = pd.to_numeric(df[score_col], errors="coerce").fillna(0.0)
+    if league_mode == "Chasing":
+        df["_rank"] = df["_val"] + df["id"].map(lambda pid: -0.25 if int(pid) in rival_ids else 0.35)
+    else:
+        df["_rank"] = df["_val"] + df["id"].map(lambda pid: 0.35 if int(pid) in rival_ids else 0.0) + 0.4 * df["minutes_share"]
+
+    remaining_slots = dict(SQUAD_QUOTAS)
+    clubs = {}
+    spent = 0.0
+    chosen_rows = []
+    chosen_ids = set()
+
+    # Pass 1: Fill positional quotas while keeping budget headroom for remaining slots
+    for _ in range(15):
+        needed_pos = [p for p, cnt in remaining_slots.items() if cnt > 0]
+        if not needed_pos:
+            break
+        slots_left_after = sum(remaining_slots.values()) - 1
+        min_reserve = slots_left_after * 3.8
+        max_price_now = budget_m - spent - min_reserve
+
+        sub = df[
+            (df["Position"].isin(needed_pos))
+            & (~df["id"].isin(chosen_ids))
+            & (df["Price (£m)"] <= max_price_now + 1e-9)
+        ]
+        if sub.empty:
+            sub = df[
+                (df["Position"].isin(needed_pos))
+                & (~df["id"].isin(chosen_ids))
+                & (df["Price (£m)"] <= budget_m - spent + 1e-9)
+            ]
+        if sub.empty:
+            break
+
+        sub = sub.assign(_ppm=sub["_rank"] / sub["Price (£m)"].clip(lower=3.5))
+        best_pick = None
+        for _, cand in sub.sort_values(["_ppm", "_rank"], ascending=[False, False]).head(25).iterrows():
+            tid = cand["team"]
+            if clubs.get(tid, 0) < max_per_club:
+                best_pick = cand
+                break
+
+        if best_pick is None:
+            fallback = sub[sub["team"].map(lambda t: clubs.get(t, 0) < max_per_club)].sort_values("_rank", ascending=False)
+            if fallback.empty:
+                break
+            best_pick = fallback.iloc[0]
+
+        pos = best_pick["Position"]
+        chosen_rows.append(best_pick)
+        chosen_ids.add(int(best_pick["id"]))
+        remaining_slots[pos] -= 1
+        clubs[best_pick["team"]] = clubs.get(best_pick["team"], 0) + 1
+        spent += float(best_pick["Price (£m)"])
+
+    if not chosen_rows:
+        return pd.DataFrame()
+
+    # Pass 2: Upgrade picks if spare budget remains
+    for _ in range(25):
+        upgraded = False
+        spare = round(budget_m - spent, 2)
+        if spare < 0.1:
+            break
+        for i, cur_row in enumerate(chosen_rows):
+            cur_p = cur_row["Position"]
+            cur_price = float(cur_row["Price (£m)"])
+            cur_rank = float(cur_row["_rank"])
+            max_allow = cur_price + spare
+
+            cands = df[
+                (df["Position"] == cur_p)
+                & (~df["id"].isin(chosen_ids))
+                & (df["Price (£m)"] <= max_allow + 1e-9)
+                & (df["_rank"] > cur_rank + 0.15)
+            ]
+            if cands.empty:
+                continue
+            for _, up in cands.sort_values("_rank", ascending=False).iterrows():
+                tid = up["team"]
+                club_after = clubs.get(tid, 0) - (1 if tid == cur_row["team"] else 0)
+                if club_after < max_per_club:
+                    clubs[cur_row["team"]] -= 1
+                    clubs[tid] = clubs.get(tid, 0) + 1
+                    chosen_ids.remove(int(cur_row["id"]))
+                    chosen_ids.add(int(up["id"]))
+                    spent = round(spent - cur_price + float(up["Price (£m)"]), 2)
+                    chosen_rows[i] = up
+                    upgraded = True
+                    break
+            if upgraded:
+                break
+        if not upgraded:
+            break
+
+    squad_out = pd.DataFrame(chosen_rows).reset_index(drop=True)
+    squad_out["slot"] = range(1, len(squad_out) + 1)
+    return squad_out
+
+
+def find_best_triple_captain(
+    active_squad: pd.DataFrame,
+    start_gw: int,
+    horizon: int,
+    league_mode: str = "Chasing",
+    rival_ids: set = None,
+) -> dict:
+    rival_ids = rival_ids or set()
+    gws = list(range(start_gw, start_gw + horizon))
+    gw_evaluations = []
+
+    for gw_num in gws:
+        scored = []
+        for _, r in active_squad.iterrows():
+            gw_xp = calc_gw_xp_for_row(r, gw_num)
+            fx_lbl, min_fdr, fx_cnt = get_gw_fixture_summary(r, gw_num)
+            is_core = int(r["id"]) in rival_ids
+            # Extra points gained from 2x -> 3x is +1x gw_xp
+            tc_bonus = gw_xp * (1.0 + (0.08 if (league_mode == "Chasing" and not is_core) else (0.06 if (league_mode != "Chasing" and is_core) else 0.0)))
+            scored.append({
+                "id": int(r["id"]),
+                "player": r["web_name"],
+                "pos": r["Position"],
+                "club": r["Short"],
+                "gw": gw_num,
+                "gw_xp": gw_xp,
+                "tc_extra_pts": round(gw_xp, 1),
+                "tc_total_pts": round(gw_xp * 3.0, 1),
+                "fx_label": fx_lbl,
+                "fx_cnt": fx_cnt,
+                "score": round(tc_bonus, 2),
+            })
+        scored.sort(key=lambda x: (x["score"], x["gw_xp"]), reverse=True)
+        best_p = scored[0] if scored else {"player": "—", "club": "—", "gw_xp": 0.0, "fx_label": "—", "score": 0.0}
+        gw_evaluations.append({
+            "GW": f"GW{gw_num}",
+            "gw_num": gw_num,
+            "Best TC Pick": f"{best_p['player']} ({best_p['club']})",
+            "Fixture": best_p["fx_label"],
+            "Player xP": best_p["gw_xp"],
+            "3x Cap Pts": round(float(best_p["gw_xp"]) * 3.0, 1),
+            "Extra vs 2x": round(float(best_p["gw_xp"]), 1),
+            "TC Score": best_p["score"],
+            "top_picks": scored[:3],
+        })
+
+    eval_df = pd.DataFrame(gw_evaluations).sort_values("TC Score", ascending=False).reset_index(drop=True)
+    best_row = eval_df.iloc[0].to_dict() if not eval_df.empty else {}
+    return {
+        "best": best_row,
+        "table": eval_df[["GW", "Best TC Pick", "Fixture", "Player xP", "3x Cap Pts", "Extra vs 2x", "TC Score"]] if not eval_df.empty else pd.DataFrame(),
+    }
+
+
+def find_best_bench_boost(
+    active_squad: pd.DataFrame,
+    best_xi_info: dict,
+    start_gw: int,
+    horizon: int,
+) -> dict:
+    bench_ids = set(best_xi_info["bench_xi"]["id"].astype(int).tolist()) if not best_xi_info["bench_xi"].empty else set()
+    gws = list(range(start_gw, start_gw + horizon))
+    gw_rows = []
+
+    for gw_num in gws:
+        bench_xp_sum = 0.0
+        bench_details = []
+        avail_bench = 0
+        for _, r in active_squad.iterrows():
+            if int(r["id"]) not in bench_ids:
+                continue
+            b_xp = calc_gw_xp_for_row(r, gw_num)
+            fx_lbl, _, fx_cnt = get_gw_fixture_summary(r, gw_num)
+            bench_xp_sum += b_xp
+            if fx_cnt > 0 and availability_factor(r.get("status", "a"), r.get("chance_of_playing_next_round")) >= 0.5:
+                avail_bench += 1
+            bench_details.append(f"{r['web_name']} ({b_xp}, {fx_lbl})")
+
+        bb_score = round(bench_xp_sum + 0.5 * avail_bench, 1)
+        gw_rows.append({
+            "GW": f"GW{gw_num}",
+            "gw_num": gw_num,
+            "Bench xP": round(bench_xp_sum, 1),
+            "Active Bench": f"{avail_bench}/4",
+            "BB Score": bb_score,
+            "Bench Breakdown": " · ".join(bench_details) if bench_details else "—",
+        })
+
+    bb_df = pd.DataFrame(gw_rows).sort_values("BB Score", ascending=False).reset_index(drop=True)
+    best_row = bb_df.iloc[0].to_dict() if not bb_df.empty else {}
+    return {
+        "best": best_row,
+        "table": bb_df[["GW", "Bench xP", "Active Bench", "BB Score", "Bench Breakdown"]] if not bb_df.empty else pd.DataFrame(),
+    }
+
+
+def suggest_free_hit_for_gw(
+    players_df: pd.DataFrame,
+    target_chip_gw: int,
+    budget_m: float,
+    max_per_club: int,
+    league_mode: str = "Chasing",
+    rival_ids: set = None,
+) -> dict:
+    pool = players_df.copy()
+    pool["Chip GW xP"] = pool.apply(lambda r: calc_gw_xp_for_row(r, target_chip_gw), axis=1)
+    fx_info = pool.apply(lambda r: get_gw_fixture_summary(r, target_chip_gw), axis=1)
+    pool["Next Fixture"] = [x[0] for x in fx_info]
+    pool["Next FDR"] = [x[1] for x in fx_info]
+    pool["Next GW xP"] = pool["Chip GW xP"]
+
+    squad_15 = _select_optimal_15_squad(
+        pool_df=pool,
+        budget_m=budget_m,
+        max_per_club=max_per_club,
+        score_col="Chip GW xP",
+        league_mode=league_mode,
+        rival_ids=rival_ids,
+    )
+    if squad_15.empty:
+        return {"squad_15": pd.DataFrame(), "xi_info": None, "total_cost": 0.0, "xi_xp": 0.0}
+
+    xi_info = pick_best_xi_and_captain(squad_15, league_mode=league_mode, rival_ids=rival_ids)
+    total_cost = round(float(squad_15["Price (£m)"].sum()), 1)
+    xi_xp = round(float(xi_info["starting_xi"]["Next GW xP"].sum()), 1)
+    return {
+        "squad_15": squad_15,
+        "xi_info": xi_info,
+        "total_cost": total_cost,
+        "xi_xp": xi_xp,
+    }
+
+
+def find_best_wildcard_plan(
+    active_squad: pd.DataFrame,
+    players_df: pd.DataFrame,
+    start_gw: int,
+    horizon: int,
+    budget_m: float,
+    max_per_club: int,
+    league_mode: str = "Chasing",
+    rival_ids: set = None,
+) -> dict:
+    gws = list(range(start_gw, start_gw + horizon))
+    current_squad_horizon_xp = round(float(active_squad["xP"].sum()), 1)
+    gw_rows = []
+    squads_by_gw = {}
+
+    for gw_num in gws:
+        pool = players_df.copy()
+        pool[f"_gw_{gw_num}_xp"] = pool.apply(lambda r: calc_gw_xp_for_row(r, gw_num), axis=1)
+        # Blend target GW xP with multi-GW horizon xP for Wildcard timing
+        pool["_wc_rank"] = 0.45 * pool[f"_gw_{gw_num}_xp"] + 0.55 * pool["xP"]
+        wc_15 = _select_optimal_15_squad(
+            pool_df=pool,
+            budget_m=budget_m,
+            max_per_club=max_per_club,
+            score_col="_wc_rank",
+            league_mode=league_mode,
+            rival_ids=rival_ids,
+        )
+        wc_horizon_xp = round(float(wc_15["xP"].sum()), 1) if not wc_15.empty else current_squad_horizon_xp
+        wc_gw_xp = round(float(wc_15[f"_gw_{gw_num}_xp"].sum()), 1) if not wc_15.empty else 0.0
+        net_gain = round(wc_horizon_xp - current_squad_horizon_xp, 1)
+
+        squads_by_gw[gw_num] = wc_15
+        gw_rows.append({
+            "GW": f"GW{gw_num}",
+            "gw_num": gw_num,
+            "WC 15-Man GW xP": wc_gw_xp,
+            "WC 15-Man Horizon xP": wc_horizon_xp,
+            "Your Squad Horizon xP": current_squad_horizon_xp,
+            "Horizon Gain": net_gain,
+        })
+
+    wc_df = pd.DataFrame(gw_rows).sort_values("Horizon Gain", ascending=False).reset_index(drop=True)
+    best_meta = wc_df.iloc[0].to_dict() if not wc_df.empty else {"gw_num": start_gw, "GW": f"GW{start_gw}", "Horizon Gain": 0.0}
+    best_gw_num = int(best_meta.get("gw_num", start_gw))
+    best_15 = squads_by_gw.get(best_gw_num, pd.DataFrame()).copy()
+
+    if not best_15.empty:
+        fx_info = best_15.apply(lambda r: get_gw_fixture_summary(r, best_gw_num), axis=1)
+        best_15["Next Fixture"] = [x[0] for x in fx_info]
+        best_15["Next FDR"] = [x[1] for x in fx_info]
+        best_15["Next GW xP"] = best_15.apply(lambda r: calc_gw_xp_for_row(r, best_gw_num), axis=1)
+        xi_info = pick_best_xi_and_captain(best_15, league_mode=league_mode, rival_ids=rival_ids)
+    else:
+        xi_info = None
+
+    return {
+        "best_gw": best_gw_num,
+        "best_meta": best_meta,
+        "squad_15": best_15,
+        "xi_info": xi_info,
+        "total_cost": round(float(best_15["Price (£m)"].sum()), 1) if not best_15.empty else 0.0,
+        "table": wc_df[["GW", "WC 15-Man GW xP", "WC 15-Man Horizon xP", "Your Squad Horizon xP", "Horizon Gain"]] if not wc_df.empty else pd.DataFrame(),
     }
 
 
@@ -1381,7 +1716,7 @@ def run_groq_coach_briefing(
     return _extract_groq_text(completion)
 
 
-def init_session_state(default_groq_key: str):
+def init_session_state(default_groq_key: str, default_gw: int = 1):
     defaults = {
         "manager_id_input": "",
         "gw_override": 0,
@@ -1399,6 +1734,8 @@ def init_session_state(default_groq_key: str):
         "num_manual_transfers": 1,
         "explorer_pos_filter": ["GKP", "DEF", "MID", "FWD"],
         "explorer_max_price": 16.0,
+        "chip_target_gw": default_gw,
+        "free_hit_budget": 100.0,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -1415,7 +1752,7 @@ pos_map = {et["id"]: et["singular_name_short"] for et in bootstrap["element_type
 players_df = pd.DataFrame(bootstrap["elements"])
 
 env_groq_key = get_default_groq_key()
-init_session_state(env_groq_key)
+init_session_state(env_groq_key, active_gw)
 
 st.markdown(render_nav(active_gw, st.session_state["league_mode"]), unsafe_allow_html=True)
 st.markdown(render_hero(active_gw, get_next_deadline_text(bootstrap["events"])), unsafe_allow_html=True)
@@ -1794,6 +2131,179 @@ with tab1:
                 unsafe_allow_html=True,
             )
 
+            # ------------------------------------------------------------------
+            # CHIP STRATEGY PLANNER (Triple Captain, Bench Boost, Free Hit, Wildcard)
+            # ------------------------------------------------------------------
+            section_title("Chip Strategy Planner", f"Optimal GW & squad recommendations across GW{target_gw}–GW{target_gw + horizon - 1}")
+            with st.container(border=True):
+                squad_total_val = round(float(active_squad["Price (£m)"].sum()) + float(updated_bank), 1)
+                avail_gws = list(range(target_gw, target_gw + horizon))
+                if st.session_state["chip_target_gw"] not in avail_gws:
+                    st.session_state["chip_target_gw"] = avail_gws[0]
+
+                c_ctl1, c_ctl2 = st.columns([1.2, 1.8])
+                with c_ctl1:
+                    chip_gw = int(
+                        st.selectbox(
+                            "Free Hit Target Gameweek",
+                            options=avail_gws,
+                            format_func=lambda g: f"GW{g}",
+                            key="chip_target_gw",
+                        )
+                    )
+                with c_ctl2:
+                    fh_budget = float(
+                        st.number_input(
+                            "Free Hit / Wildcard Squad Budget (£m)",
+                            min_value=70.0,
+                            max_value=130.0,
+                            step=0.1,
+                            key="free_hit_budget",
+                        )
+                    )
+                st.caption(f"Tip: Standard FPL budget is **£100.0m** (your active squad + bank value is **£{squad_total_val:.1f}m**).")
+
+                tc_res = find_best_triple_captain(
+                    active_squad=active_squad,
+                    start_gw=target_gw,
+                    horizon=horizon,
+                    league_mode=league_mode,
+                    rival_ids=rival_ids_set,
+                )
+                bb_res = find_best_bench_boost(
+                    active_squad=active_squad,
+                    best_xi_info=best_xi_info,
+                    start_gw=target_gw,
+                    horizon=horizon,
+                )
+                fh_res = suggest_free_hit_for_gw(
+                    players_df=players_df,
+                    target_chip_gw=chip_gw,
+                    budget_m=fh_budget,
+                    max_per_club=max_per_club,
+                    league_mode=league_mode,
+                    rival_ids=rival_ids_set,
+                )
+                wc_res = find_best_wildcard_plan(
+                    active_squad=active_squad,
+                    players_df=players_df,
+                    start_gw=target_gw,
+                    horizon=horizon,
+                    budget_m=fh_budget,
+                    max_per_club=max_per_club,
+                    league_mode=league_mode,
+                    rival_ids=rival_ids_set,
+                )
+
+                tc_best = tc_res.get("best", {})
+                bb_best = bb_res.get("best", {})
+                wc_meta = wc_res.get("best_meta", {})
+
+                st.markdown(
+                    render_stats(
+                        [
+                            (
+                                "Triple Captain",
+                                f"{tc_best.get('GW', '—')} · {tc_best.get('Best TC Pick', '—')}",
+                                f"+{tc_best.get('Extra vs 2x', 0.0)} extra pts ({tc_best.get('3x Cap Pts', 0.0)} 3x pts)",
+                            ),
+                            (
+                                "Bench Boost",
+                                f"{bb_best.get('GW', '—')}",
+                                f"Bench xP: {bb_best.get('Bench xP', 0.0)} · {bb_best.get('Active Bench', '—')}",
+                            ),
+                            (
+                                "Free Hit",
+                                f"GW{chip_gw}",
+                                f"XI xP: {fh_res.get('xi_xp', 0.0)} · Cost £{fh_res.get('total_cost', 0.0):.1f}m",
+                            ),
+                            (
+                                "Wildcard",
+                                f"{wc_meta.get('GW', '—')}",
+                                f"Horizon gain: {wc_meta.get('Horizon Gain', 0.0):+.1f} pts · £{wc_res.get('total_cost', 0.0):.1f}m",
+                            ),
+                        ]
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+                chip_tab_tc, chip_tab_bb, chip_tab_fh, chip_tab_wc = st.tabs(
+                    ["Triple Captain", "Bench Boost", "Free Hit Squad", "Wildcard Plan"]
+                )
+
+                with chip_tab_tc:
+                    st.markdown(
+                        f"**Best Triple Captain Window:** **{tc_best.get('GW', '—')}** on **{tc_best.get('Best TC Pick', '—')}** "
+                        f"({tc_best.get('Fixture', '—')}, projected **{tc_best.get('3x Cap Pts', 0.0)}** pts as 3x captain)."
+                    )
+                    if not tc_res["table"].empty:
+                        st.dataframe(tc_res["table"], width="stretch", hide_index=True)
+
+                with chip_tab_bb:
+                    st.markdown(
+                        f"**Best Bench Boost Week:** **{bb_best.get('GW', '—')}** — projected **{bb_best.get('Bench xP', 0.0)}** bench xP "
+                        f"({bb_best.get('Bench Breakdown', '—')})."
+                    )
+                    if not bb_res["table"].empty:
+                        st.dataframe(bb_res["table"], width="stretch", hide_index=True)
+
+                with chip_tab_fh:
+                    fh_squad = fh_res.get("squad_15", pd.DataFrame())
+                    fh_xi = fh_res.get("xi_info")
+                    if not fh_squad.empty and fh_xi is not None:
+                        fh_cap = fh_xi["captain"]
+                        fh_vc = fh_xi["vice_captain"]
+                        st.markdown(
+                            f"**Suggested Free Hit Squad (GW{chip_gw}):** Cost **£{fh_res['total_cost']:.1f}m / £{fh_budget:.1f}m** · "
+                            f"Formation **{fh_xi['formation']}** · Captain **{fh_cap['web_name']} ({fh_cap['Short']})** · VC **{fh_vc['web_name']}**"
+                        )
+                        st.markdown(
+                            render_pitch_html(
+                                fh_xi["starting_xi"],
+                                fh_xi["bench_xi"],
+                                int(fh_cap["id"]),
+                                int(fh_vc["id"]),
+                            ),
+                            unsafe_allow_html=True,
+                        )
+                        st.dataframe(
+                            fh_squad[["Position", "web_name", "Short", "Price (£m)", "Next Fixture", "Next GW xP", "xP"]]
+                            .rename(columns={"Position": "Pos", "web_name": "Player", "Short": "Club", "Next GW xP": f"GW{chip_gw} xP"}),
+                            width="stretch",
+                            hide_index=True,
+                        )
+                    else:
+                        st.info("Could not assemble a Free Hit squad within the selected budget.")
+
+                with chip_tab_wc:
+                    wc_squad = wc_res.get("squad_15", pd.DataFrame())
+                    wc_xi = wc_res.get("xi_info")
+                    st.markdown(
+                        f"**Best Wildcard Week:** **{wc_meta.get('GW', '—')}** "
+                        f"(15-man horizon xP: **{wc_meta.get('WC 15-Man Horizon xP', 0.0)}** vs current squad **{wc_meta.get('Your Squad Horizon xP', 0.0)}**, "
+                        f"net gain **{wc_meta.get('Horizon Gain', 0.0):+.1f}** pts · cost **£{wc_res.get('total_cost', 0.0):.1f}m / £{fh_budget:.1f}m**)."
+                    )
+                    if not wc_squad.empty and wc_xi is not None:
+                        wc_cap = wc_xi["captain"]
+                        wc_vc = wc_xi["vice_captain"]
+                        st.markdown(
+                            render_pitch_html(
+                                wc_xi["starting_xi"],
+                                wc_xi["bench_xi"],
+                                int(wc_cap["id"]),
+                                int(wc_vc["id"]),
+                            ),
+                            unsafe_allow_html=True,
+                        )
+                        st.dataframe(
+                            wc_squad[["Position", "web_name", "Short", "Price (£m)", "Next Fixture", "Next GW xP", "xP"]]
+                            .rename(columns={"Position": "Pos", "web_name": "Player", "Short": "Club", "Next GW xP": f"GW{wc_res['best_gw']} xP"}),
+                            width="stretch",
+                            hide_index=True,
+                        )
+                    if not wc_res["table"].empty:
+                        st.dataframe(wc_res["table"], width="stretch", hide_index=True)
+
             section_title(
                 "Mini-League Differentials & Targets",
                 "Catch-up differentials off rival list" if league_mode == "Chasing" else "Lead-protection & rival cover picks",
@@ -1960,7 +2470,7 @@ with tab1:
             st.error(f"Could not pull picks for Manager ID `{mgr_id}`. {err_msg or ''}")
             st.caption("Tip: Check your ID in the FPL browser URL (it's the number after `/entry/`), and try setting **Gameweek Override** in the sidebar.")
     else:
-        st.info("Enter your **FPL Manager ID** in the Quick Setup box above (or the sidebar) to pull your live squad, analyze mini-league differentials, and get your GW13 plan.")
+        st.info("Enter your **FPL Manager ID** in the Quick Setup box above (or the sidebar) to pull your live squad, analyze mini-league differentials, and get your GW plan.")
 
 with tab2:
     section_title("Fixture ticker", f"Next {horizon} gameweeks from GW{target_gw}, best fixture swing first")
