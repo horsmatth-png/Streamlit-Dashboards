@@ -307,6 +307,26 @@ def get_gw_fixture_summary(row, gw_num: int) -> tuple:
     return label, min(fdrs), len(matched)
 
 
+def get_gw_opponent_summary(row, gw_num: int, id_to_short: dict, fixtures: list) -> tuple:
+    team_id = row.get("team")
+    matched = []
+    for fx in fixtures:
+        if fx.get("event") != gw_num:
+            continue
+        if fx.get("team_h") == team_id:
+            opp_short = id_to_short.get(fx.get("team_a"), "?")
+            matched.append((f"{opp_short.upper()} (H)", int(fx.get("team_h_difficulty", 3))))
+        elif fx.get("team_a") == team_id:
+            opp_short = id_to_short.get(fx.get("team_h"), "?")
+            matched.append((f"{opp_short.lower()} (A)", int(fx.get("team_a_difficulty", 3))))
+
+    if not matched:
+        return "Blank", 3, 0
+    opp_str = ", ".join(lbl for lbl, _ in matched)
+    min_fdr = min(fdr for _, fdr in matched)
+    return opp_str, min_fdr, len(matched)
+
+
 def next_gw_xp(row) -> float:
     fixtures = row.get("Fixture List")
     if not isinstance(fixtures, list) or not fixtures:
@@ -439,7 +459,6 @@ def _select_optimal_15_squad(
     league_mode: str = "Chasing",
     rival_ids: set = None,
 ) -> pd.DataFrame:
-    """Greedy budget- and club-cap-constrained 15-man squad selector (2 GKP, 5 DEF, 5 MID, 3 FWD)."""
     rival_ids = rival_ids or set()
     df = pool_df[pool_df["status"].fillna("a") == "a"].copy()
     if df.empty:
@@ -457,7 +476,6 @@ def _select_optimal_15_squad(
     chosen_rows = []
     chosen_ids = set()
 
-    # Pass 1: Fill positional quotas while keeping budget headroom for remaining slots
     for _ in range(15):
         needed_pos = [p for p, cnt in remaining_slots.items() if cnt > 0]
         if not needed_pos:
@@ -504,7 +522,6 @@ def _select_optimal_15_squad(
     if not chosen_rows:
         return pd.DataFrame()
 
-    # Pass 2: Upgrade picks if spare budget remains
     for _ in range(25):
         upgraded = False
         spare = round(budget_m - spent, 2)
@@ -561,10 +578,16 @@ def find_best_triple_captain(
         scored = []
         for _, r in active_squad.iterrows():
             gw_xp = calc_gw_xp_for_row(r, gw_num)
-            fx_lbl, min_fdr, fx_cnt = get_gw_fixture_summary(r, gw_num)
+            fx_lbl, _, fx_cnt = get_gw_fixture_summary(r, gw_num)
             is_core = int(r["id"]) in rival_ids
-            # Extra points gained from 2x -> 3x is +1x gw_xp
-            tc_bonus = gw_xp * (1.0 + (0.08 if (league_mode == "Chasing" and not is_core) else (0.06 if (league_mode != "Chasing" and is_core) else 0.0)))
+            tc_bonus = gw_xp * (
+                1.0
+                + (
+                    0.08
+                    if (league_mode == "Chasing" and not is_core)
+                    else (0.06 if (league_mode != "Chasing" and is_core) else 0.0)
+                )
+            )
             scored.append({
                 "id": int(r["id"]),
                 "player": r["web_name"],
@@ -647,12 +670,14 @@ def suggest_free_hit_for_gw(
     target_chip_gw: int,
     budget_m: float,
     max_per_club: int,
+    id_to_short: dict,
+    fixtures: list,
     league_mode: str = "Chasing",
     rival_ids: set = None,
 ) -> dict:
     pool = players_df.copy()
     pool["Chip GW xP"] = pool.apply(lambda r: calc_gw_xp_for_row(r, target_chip_gw), axis=1)
-    fx_info = pool.apply(lambda r: get_gw_fixture_summary(r, target_chip_gw), axis=1)
+    fx_info = pool.apply(lambda r: get_gw_opponent_summary(r, target_chip_gw, id_to_short, fixtures), axis=1)
     pool["Next Fixture"] = [x[0] for x in fx_info]
     pool["Next FDR"] = [x[1] for x in fx_info]
     pool["Next GW xP"] = pool["Chip GW xP"]
@@ -686,6 +711,8 @@ def find_best_wildcard_plan(
     horizon: int,
     budget_m: float,
     max_per_club: int,
+    id_to_short: dict,
+    fixtures: list,
     league_mode: str = "Chasing",
     rival_ids: set = None,
 ) -> dict:
@@ -697,7 +724,6 @@ def find_best_wildcard_plan(
     for gw_num in gws:
         pool = players_df.copy()
         pool[f"_gw_{gw_num}_xp"] = pool.apply(lambda r: calc_gw_xp_for_row(r, gw_num), axis=1)
-        # Blend target GW xP with multi-GW horizon xP for Wildcard timing
         pool["_wc_rank"] = 0.45 * pool[f"_gw_{gw_num}_xp"] + 0.55 * pool["xP"]
         wc_15 = _select_optimal_15_squad(
             pool_df=pool,
@@ -727,7 +753,7 @@ def find_best_wildcard_plan(
     best_15 = squads_by_gw.get(best_gw_num, pd.DataFrame()).copy()
 
     if not best_15.empty:
-        fx_info = best_15.apply(lambda r: get_gw_fixture_summary(r, best_gw_num), axis=1)
+        fx_info = best_15.apply(lambda r: get_gw_opponent_summary(r, best_gw_num, id_to_short, fixtures), axis=1)
         best_15["Next Fixture"] = [x[0] for x in fx_info]
         best_15["Next FDR"] = [x[1] for x in fx_info]
         best_15["Next GW xP"] = best_15.apply(lambda r: calc_gw_xp_for_row(r, best_gw_num), axis=1)
@@ -1170,7 +1196,8 @@ def build_fixture_swing_df(teams_df: pd.DataFrame, fixtures: list, start_gw: int
 
         if fxs:
             first_gw, first_opp, first_home, first_fdr = fxs[0]
-            next_fx_map[tid] = f"{id_to_short[first_opp]} ({'H' if first_home else 'A'})"
+            opp_lbl = id_to_short[first_opp].upper() if first_home else id_to_short[first_opp].lower()
+            next_fx_map[tid] = f"{opp_lbl} ({'H' if first_home else 'A'})"
             next_fdr_map[tid] = first_fdr
 
         weighted_ease = 0.0
@@ -1748,6 +1775,7 @@ bootstrap, fixtures = load_fpl_data()
 active_gw = get_active_or_latest_gw(bootstrap["events"])
 
 teams_df = pd.DataFrame(bootstrap["teams"])
+id_to_short_map = dict(zip(teams_df["id"], teams_df["short_name"]))
 pos_map = {et["id"]: et["singular_name_short"] for et in bootstrap["element_types"]}
 players_df = pd.DataFrame(bootstrap["elements"])
 
@@ -2131,9 +2159,6 @@ with tab1:
                 unsafe_allow_html=True,
             )
 
-            # ------------------------------------------------------------------
-            # CHIP STRATEGY PLANNER (Triple Captain, Bench Boost, Free Hit, Wildcard)
-            # ------------------------------------------------------------------
             section_title("Chip Strategy Planner", f"Optimal GW & squad recommendations across GW{target_gw}–GW{target_gw + horizon - 1}")
             with st.container(border=True):
                 squad_total_val = round(float(active_squad["Price (£m)"].sum()) + float(updated_bank), 1)
@@ -2181,6 +2206,8 @@ with tab1:
                     target_chip_gw=chip_gw,
                     budget_m=fh_budget,
                     max_per_club=max_per_club,
+                    id_to_short=id_to_short_map,
+                    fixtures=fixtures,
                     league_mode=league_mode,
                     rival_ids=rival_ids_set,
                 )
@@ -2191,6 +2218,8 @@ with tab1:
                     horizon=horizon,
                     budget_m=fh_budget,
                     max_per_club=max_per_club,
+                    id_to_short=id_to_short_map,
+                    fixtures=fixtures,
                     league_mode=league_mode,
                     rival_ids=rival_ids_set,
                 )
@@ -2268,7 +2297,7 @@ with tab1:
                         )
                         st.dataframe(
                             fh_squad[["Position", "web_name", "Short", "Price (£m)", "Next Fixture", "Next GW xP", "xP"]]
-                            .rename(columns={"Position": "Pos", "web_name": "Player", "Short": "Club", "Next GW xP": f"GW{chip_gw} xP"}),
+                            .rename(columns={"Position": "Pos", "web_name": "Player", "Short": "Club", "Next Fixture": "Opponent", "Next GW xP": f"GW{chip_gw} xP"}),
                             width="stretch",
                             hide_index=True,
                         )
@@ -2297,7 +2326,7 @@ with tab1:
                         )
                         st.dataframe(
                             wc_squad[["Position", "web_name", "Short", "Price (£m)", "Next Fixture", "Next GW xP", "xP"]]
-                            .rename(columns={"Position": "Pos", "web_name": "Player", "Short": "Club", "Next GW xP": f"GW{wc_res['best_gw']} xP"}),
+                            .rename(columns={"Position": "Pos", "web_name": "Player", "Short": "Club", "Next Fixture": "Opponent", "Next GW xP": f"GW{wc_res['best_gw']} xP"}),
                             width="stretch",
                             hide_index=True,
                         )
